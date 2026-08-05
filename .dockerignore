@@ -1,0 +1,15 @@
+.git
+.project-notes
+.venv
+.tracewake
+__pycache__
+.pytest_cache
+.mypy_cache
+.ruff_cache
+*.pyc
+build
+dist
+# No image copies these, and on a machine that has run the harnesses they are
+# the build context: provider binaries and state under deploy/ and retained telemetry under evidence/.
+deploy
+evidence

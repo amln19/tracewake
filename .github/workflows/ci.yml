@@ -1,0 +1,235 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Python 3.13 / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --locked --python 3.13
+      - run: uv run --python 3.13 ruff check .
+      - run: uv run --python 3.13 mypy
+      - run: PYTHONHASHSEED=0 uv run --python 3.13 pytest
+
+  package:
+    name: Build, installed-wheel smoke test, and sdist suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: uv build
+      - name: Check artifact contents
+        run: |
+          python - <<'PY'
+          import tarfile
+          import zipfile
+          from pathlib import Path
+
+          artifacts = [*Path("dist").glob("*.tar.gz"), *Path("dist").glob("*.whl")]
+          assert len(artifacts) == 2, artifacts
+          for artifact in artifacts:
+              if artifact.suffix == ".whl":
+                  with zipfile.ZipFile(artifact) as archive:
+                      names = archive.namelist()
+                  roots = {Path(name).parts[0] for name in names}
+                  assert "tracewake" in roots
+                  assert all(
+                      root == "tracewake"
+                      or (root.startswith("tracewake-") and root.endswith(".dist-info"))
+                      for root in roots
+                  ), (artifact, roots)
+              else:
+                  with tarfile.open(artifact) as archive:
+                      names = archive.getnames()
+                  roots = {
+                      Path(name).parts[1]
+                      for name in names
+                      if len(Path(name).parts) > 1
+                  }
+                  allowed = {
+                      ".gitignore",
+                      "LICENSE",
+                      "PKG-INFO",
+                      "README.md",
+                      "contracts",
+                      "contracttest",
+                      "evidence",
+                      "pyproject.toml",
+                      "tests",
+                      "tracewake",
+                  }
+                  assert roots <= allowed, (artifact, roots - allowed)
+          PY
+      - name: Install wheel in a clean environment
+        run: |
+          python -m venv "$RUNNER_TEMP/tracewake-wheel"
+          "$RUNNER_TEMP/tracewake-wheel/bin/python" -m pip install dist/*.whl
+      - name: Run installed-package smoke example
+        run: |
+          smoke="$RUNNER_TEMP/tracewake-smoke"
+          mkdir "$smoke"
+          recorded=$("$RUNNER_TEMP/tracewake-wheel/bin/tracewake" record \
+            --store "$smoke/store" --name smoke -- \
+            "$RUNNER_TEMP/tracewake-wheel/bin/python" -c \
+            'import tracewake; s = tracewake.current(); print(s.clock.time()); s.outcome(status="ok")')
+          replayed=$("$RUNNER_TEMP/tracewake-wheel/bin/tracewake" replay smoke --store "$smoke/store")
+          test "$(printf '%s\n' "$recorded" | head -n 1)" = \
+            "$(printf '%s\n' "$replayed" | head -n 1)"
+      # Run the tests from the sdist so omitted checkout files cannot mask issues.
+      - name: Run the shipped suite against the unpacked sdist
+        run: |
+          sdist=$(ls dist/*.tar.gz)
+          unpacked="$RUNNER_TEMP/tracewake-sdist"
+          mkdir "$unpacked"
+          tar -xzf "$sdist" -C "$unpacked" --strip-components=1
+          "$RUNNER_TEMP/tracewake-wheel/bin/python" -m pip install pytest
+          cd "$unpacked"
+          PYTHONHASHSEED=0 "$RUNNER_TEMP/tracewake-wheel/bin/python" -m pytest -q
+
+  contracts:
+    name: Contract compatibility / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: contracttest/go/go.mod
+          cache: false
+      - run: uv sync --locked --python 3.13
+      - run: uv run --python 3.13 python -m tracewake.contracts --output contracts/schemas/v1 --check
+      - run: uv run --python 3.13 python -m contracttest.generate_fixtures --output contracttest/fixtures/v1 --check
+      - run: go test ./...
+        working-directory: contracttest/go
+      - run: go test -race ./...
+        working-directory: contracttest/go
+      - run: go test -fuzz=FuzzContractValidatorsDoNotPanic -fuzztime=3s
+        working-directory: contracttest/go
+
+  control-plane:
+    name: Go control plane and PostgreSQL lifecycle
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 1s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      TRACEWAKE_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1/postgres?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: controlplane/go.mod
+          cache-dependency-path: controlplane/go.sum
+      # These tests skip when the database is unavailable; treat any skip as a
+      # CI failure rather than reporting an untested job as successful.
+      - name: Test, and fail if the database-backed tests skipped
+        run: |
+          if ! go test -count=1 -v ./... > "$RUNNER_TEMP/control-plane.log" 2>&1; then
+            cat "$RUNNER_TEMP/control-plane.log"
+            exit 1
+          fi
+          if grep -q -e '--- SKIP' "$RUNNER_TEMP/control-plane.log"; then
+            grep -e '--- SKIP' "$RUNNER_TEMP/control-plane.log"
+            echo "::error::control-plane tests skipped, so the database was not reachable"
+            exit 1
+          fi
+        working-directory: controlplane
+      - run: go test -race ./...
+        working-directory: controlplane
+      - run: go test -run=^$ -fuzz=FuzzNormalizedDigest -fuzztime=3s ./internal/controlplane
+        working-directory: controlplane
+      - run: go vet ./...
+        working-directory: controlplane
+      - run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.6.0
+          "$(go env GOPATH)/bin/govulncheck" ./...
+        working-directory: controlplane
+
+  evidence:
+    name: Operational evidence harness
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      # This job runs a long-lived worker; disabling the cache avoids teardown
+      # contention between that process and uv's cache cleanup.
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: controlplane/go.mod
+          cache-dependency-path: controlplane/go.sum
+      - name: Put the PostgreSQL server binaries on PATH
+        run: ls -d /usr/lib/postgresql/*/bin | tee -a "$GITHUB_PATH"
+      - run: uv sync --locked --python 3.13
+      # Evidence is generated in the runner workspace; generated results are
+      # not retained in the repository.
+      - run: uv run --python 3.13 python -m evidence --quick --output "$RUNNER_TEMP/evidence"
+      - run: TRACEWAKE_EVIDENCE_DIR="$RUNNER_TEMP/evidence" uv run --python 3.13 pytest evidence/test_results.py
+
+  images:
+    name: Docker images
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f controlplane/Dockerfile -t tracewake-control-plane:test .
+      - run: docker build -f Dockerfile.worker -t tracewake-worker:test .
+
+  terraform:
+    name: Terraform configuration
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+      - run: terraform fmt -check -recursive
+        working-directory: deploy/aws
+      - run: terraform init -backend=false
+        working-directory: deploy/aws
+      - run: terraform validate
+        working-directory: deploy/aws
+      - run: terraform test
+        working-directory: deploy/aws

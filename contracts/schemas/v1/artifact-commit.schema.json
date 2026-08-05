@@ -1,0 +1,234 @@
+{
+  "$defs": {
+    "CommittedCompanion": {
+      "additionalProperties": false,
+      "properties": {
+        "artifact_id": {
+          "format": "uuid",
+          "title": "Artifact Id",
+          "type": "string"
+        },
+        "digest": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Digest",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "diff_html",
+            "timeline_html"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "media_type": {
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Media Type",
+          "type": "string"
+        },
+        "object_key": {
+          "maxLength": 512,
+          "minLength": 1,
+          "title": "Object Key",
+          "type": "string"
+        },
+        "object_version": {
+          "maxLength": 256,
+          "minLength": 1,
+          "title": "Object Version",
+          "type": "string"
+        },
+        "schema_name": {
+          "anyOf": [
+            {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Schema Name"
+        },
+        "schema_version": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Schema Version"
+        },
+        "size": {
+          "minimum": 0,
+          "title": "Size",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "artifact_id",
+        "object_key",
+        "object_version",
+        "digest",
+        "size",
+        "media_type",
+        "kind"
+      ],
+      "title": "CommittedCompanion",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "artifact_id": {
+      "format": "uuid",
+      "title": "Artifact Id",
+      "type": "string"
+    },
+    "attempt_number": {
+      "maximum": 3,
+      "minimum": 1,
+      "title": "Attempt Number",
+      "type": "integer"
+    },
+    "bundle_digest": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        {
+          "const": "",
+          "type": "string"
+        }
+      ],
+      "title": "Bundle Digest"
+    },
+    "bundle_format_version": {
+      "maximum": 1,
+      "minimum": 0,
+      "title": "Bundle Format Version",
+      "type": "integer"
+    },
+    "cassette_format_version": {
+      "maximum": 1,
+      "minimum": 0,
+      "title": "Cassette Format Version",
+      "type": "integer"
+    },
+    "companions": {
+      "items": {
+        "$ref": "#/$defs/CommittedCompanion"
+      },
+      "maxItems": 1,
+      "title": "Companions",
+      "type": "array"
+    },
+    "digest": {
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Digest",
+      "type": "string"
+    },
+    "event_count": {
+      "maximum": 100000,
+      "minimum": 0,
+      "title": "Event Count",
+      "type": "integer"
+    },
+    "event_schema_version": {
+      "maximum": 1,
+      "minimum": 0,
+      "title": "Event Schema Version",
+      "type": "integer"
+    },
+    "kind": {
+      "enum": [
+        "validation_json",
+        "diff_json",
+        "timeline_json"
+      ],
+      "title": "Kind",
+      "type": "string"
+    },
+    "logical_run_digest": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        {
+          "const": "",
+          "type": "string"
+        }
+      ],
+      "title": "Logical Run Digest"
+    },
+    "media_type": {
+      "const": "application/json",
+      "title": "Media Type",
+      "type": "string"
+    },
+    "object_key": {
+      "maxLength": 512,
+      "minLength": 1,
+      "title": "Object Key",
+      "type": "string"
+    },
+    "object_version": {
+      "maxLength": 256,
+      "minLength": 1,
+      "title": "Object Version",
+      "type": "string"
+    },
+    "protocol_version": {
+      "const": 1,
+      "title": "Protocol Version",
+      "type": "integer"
+    },
+    "schema_name": {
+      "const": "result-envelope",
+      "title": "Schema Name",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "size": {
+      "maximum": 67108864,
+      "minimum": 0,
+      "title": "Size",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "artifact_id",
+    "object_key",
+    "object_version",
+    "digest",
+    "size",
+    "media_type",
+    "schema_name",
+    "schema_version",
+    "protocol_version",
+    "attempt_number",
+    "kind",
+    "logical_run_digest",
+    "bundle_digest",
+    "event_count",
+    "bundle_format_version",
+    "cassette_format_version",
+    "event_schema_version",
+    "companions"
+  ],
+  "title": "ArtifactCommit",
+  "type": "object"
+}
