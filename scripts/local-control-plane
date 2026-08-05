@@ -1,0 +1,181 @@
+#!/bin/sh
+set -eu
+umask 077
+
+project_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+state_root=${TRACEWAKE_LOCAL_STATE:-"$project_root/.tracewake/hosted"}
+case "$state_root" in
+    /*) ;;
+    *) state_root="$PWD/$state_root" ;;
+esac
+postgres_port=${TRACEWAKE_POSTGRES_PORT:-55432}
+public_port=${TRACEWAKE_PUBLIC_PORT:-8080}
+worker_port=${TRACEWAKE_PRIVATE_PORT:-8081}
+
+for port in "$postgres_port" "$public_port" "$worker_port"; do
+    case "$port" in
+        *[!0-9]*|0*|??????*) echo "Invalid port: $port" >&2; exit 1 ;;
+    esac
+    if [ "$port" -gt 65535 ]; then
+        echo "Invalid port: $port" >&2
+        exit 1
+    fi
+done
+if [ "$public_port" = "$worker_port" ]; then
+    echo "The public and worker APIs need different ports" >&2
+    exit 1
+fi
+
+for command in go initdb pg_ctl createdb psql uv openssl curl sed; do
+    command -v "$command" >/dev/null || {
+        echo "Missing required command: $command" >&2
+        exit 1
+    }
+done
+
+mkdir -p "$state_root"
+state_root=$(CDPATH= cd -- "$state_root" && pwd -P)
+postgres_data="$state_root/postgres"
+postgres_socket="$state_root/socket"
+artifact_root="$state_root/artifacts"
+credential_file="$state_root/credentials.json"
+secret_file="$state_root/secrets"
+binary="$state_root/tracewaked"
+public_url="http://127.0.0.1:$public_port"
+worker_url="http://127.0.0.1:$worker_port"
+
+mkdir -p "$postgres_socket" "$artifact_root"
+chmod 700 "$state_root" "$postgres_socket" "$artifact_root"
+
+# Keep hosted configuration from redirecting a local launch to AWS or
+# overriding the credentials and object URLs for this stack.
+unset TRACEWAKE_ARTIFACT_BUCKET TRACEWAKE_JOB_QUEUE_URL
+unset TRACEWAKE_BOOTSTRAP_TOKEN TRACEWAKE_WORKER_BOOTSTRAP_TOKEN
+unset TRACEWAKE_WORKER_ID TRACEWAKE_WORKER_TOKEN TRACEWAKE_WORKER_CA_PEM
+unset TRACEWAKE_TOKEN_PEPPER TRACEWAKE_WORKER_PEPPER
+unset TRACEWAKE_TOKEN_PEPPER_VERSION TRACEWAKE_WORKER_PEPPER_VERSION
+unset TRACEWAKE_TOKEN_PEPPER_PREVIOUS TRACEWAKE_WORKER_PEPPER_PREVIOUS
+unset PGSERVICE PGHOSTADDR
+export PGHOST="$postgres_socket" PGPORT="$postgres_port" PGUSER=tracewake
+
+if [ ! -f "$secret_file" ]; then
+    if [ -f "$postgres_data/PG_VERSION" ] || [ -f "$credential_file" ]; then
+        echo "Missing secrets for existing local state: $secret_file" >&2
+        exit 1
+    fi
+    tenant_pepper=$(openssl rand -hex 32)
+    worker_pepper=$(openssl rand -hex 32)
+    printf "TRACEWAKE_TOKEN_PEPPER='%s'\nTRACEWAKE_WORKER_PEPPER='%s'\n" "$tenant_pepper" "$worker_pepper" >"$secret_file"
+fi
+# Read the existing file format as data, without executing it as shell code.
+tenant_pepper=$(sed -n "s/^TRACEWAKE_TOKEN_PEPPER='\([0-9a-f]\{64\}\)'$/\1/p" "$secret_file")
+worker_pepper=$(sed -n "s/^TRACEWAKE_WORKER_PEPPER='\([0-9a-f]\{64\}\)'$/\1/p" "$secret_file")
+if [ "${#tenant_pepper}" -ne 64 ] || [ "${#worker_pepper}" -ne 64 ]; then
+    echo "Invalid local secrets file: $secret_file" >&2
+    exit 1
+fi
+
+api_pid=
+worker_pid=
+postgres_started=
+cleanup() {
+    trap - EXIT
+    trap '' INT TERM HUP
+    if [ -n "$worker_pid" ]; then
+        kill "$worker_pid" 2>/dev/null || :
+        wait "$worker_pid" 2>/dev/null || :
+    fi
+    if [ -n "$api_pid" ]; then
+        kill "$api_pid" 2>/dev/null || :
+        wait "$api_pid" 2>/dev/null || :
+    fi
+    if [ -n "$postgres_started" ]; then
+        pg_ctl -D "$postgres_data" -m fast -w stop >/dev/null
+    fi
+}
+trap cleanup EXIT
+trap 'exit 0' INT TERM HUP
+
+if [ ! -f "$postgres_data/PG_VERSION" ]; then
+    initdb -D "$postgres_data" -A trust -U tracewake --no-locale
+fi
+# pg_ctl passes -o to a shell. Expand the socket path there as one argument.
+pg_ctl -D "$postgres_data" -l "$state_root/postgres.log" -w \
+    -o "-p $postgres_port -h '' -k \"\$PGHOST\"" start
+postgres_started=1
+database_exists=$(psql -X -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='tracewake'")
+if [ "$database_exists" != 1 ]; then
+    createdb tracewake
+fi
+
+(cd "$project_root/controlplane" && go build -o "$binary" ./cmd/tracewaked)
+TRACEWAKE_DATABASE_URL="postgres://tracewake@/tracewake?sslmode=disable" \
+TRACEWAKE_TOKEN_PEPPER="$tenant_pepper" \
+TRACEWAKE_WORKER_PEPPER="$worker_pepper" \
+TRACEWAKE_ARTIFACT_ROOT="$artifact_root" \
+TRACEWAKE_LISTEN_ADDR="127.0.0.1:$public_port" \
+TRACEWAKE_WORKER_LISTEN_ADDR="127.0.0.1:$worker_port" \
+TRACEWAKE_PUBLIC_BASE_URL="$public_url" \
+TRACEWAKE_WORKER_BASE_URL="$worker_url" \
+TRACEWAKE_BOOTSTRAP_FILE="$credential_file" \
+TRACEWAKE_RESULT_SCHEMA="$project_root/contracts/schemas/v1/result-envelope.schema.json" \
+TRACEWAKE_SERVICE_VERSION="$(git -C "$project_root" describe --tags --always --dirty 2>/dev/null || echo unknown)" \
+"$binary" &
+api_pid=$!
+
+ready() {
+    curl --noproxy '*' --max-time 2 --fail --silent --output /dev/null "$1/readyz"
+}
+tries=0
+until [ -f "$credential_file" ] && ready "$public_url" && ready "$worker_url"; do
+    if ! kill -0 "$api_pid" 2>/dev/null || [ "$tries" -ge 30 ]; then
+        echo "Control plane did not become ready on both ports" >&2
+        exit 1
+    fi
+    tries=$((tries + 1))
+    sleep 1
+done
+
+# A restarted stack can have credentials for a different database. Check both
+# tokens before announcing readiness, without putting them in command arguments.
+python=$(uv run --locked --project "$project_root" python - "$credential_file" "$public_url" "$worker_url" <<'PY'
+import json
+import sys
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+from tracewake.worker import WorkerClient
+
+path, public, private = sys.argv[1:]
+try:
+    credentials = json.loads(Path(path).read_text(encoding="utf-8"))
+    worker = WorkerClient(private, credentials["worker_id"], credentials["worker_token"])
+    if worker.json("GET", "/internal/v1/identity")["worker_id"] != worker.worker_id:
+        raise ValueError("worker identity mismatch")
+    request = Request(public + "/v1/runs?limit=1", headers={"Authorization": "Bearer " + credentials["token"]})
+    with urlopen(request, timeout=5):
+        pass
+except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+    raise SystemExit(f"Cannot authenticate local credentials in {path}")
+print(sys.executable)
+PY
+)
+
+# Run the worker directly so the launcher owns its PID. A background shell
+# job inherits ignored SIGINT, which would break the worker's SIGTERM handler.
+TRACEWAKE_WORKER_URL="$worker_url" \
+TRACEWAKE_WORKER_CREDENTIALS_FILE="$credential_file" \
+TRACEWAKE_WORKER_BUILD=local-command \
+"$python" -c '
+import signal
+from tracewake.worker import main
+signal.signal(signal.SIGINT, signal.default_int_handler)
+main()
+' &
+worker_pid=$!
+
+printf '%s\n' "Tracewake control plane: $public_url"
+printf '%s\n' "Credentials: $credential_file"
+while kill -0 "$api_pid" 2>/dev/null && kill -0 "$worker_pid" 2>/dev/null; do sleep 1; done
+echo "Control plane or worker exited unexpectedly" >&2
+exit 1
